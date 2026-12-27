@@ -12,6 +12,8 @@ uses [Semantic Versioning](https://semver.org/).
   is not. `AddEqual`, `AddAtLeast` and `AddAtMost` now return a `Constraint`
   to call them on.
 - `AddExactlyOne` requires exactly one of several choices.
+- `Task` and `Model.AddNoOverlap`, which keep tasks from running at the same
+  time.
 
 ## [0.0.1] - 2026-12-27
 
