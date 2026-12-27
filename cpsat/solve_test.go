@@ -93,6 +93,7 @@ func TestInvalidOptions(t *testing.T) {
 	m := cpsat.NewModel()
 	for _, o := range []cpsat.Options{
 		{TimeLimit: -1}, {StepLimit: -1}, {StepLimit: math.NaN()}, {Workers: -1}, {Workers: 10_001},
+		{GapLimit: -0.05}, {GapLimit: math.Inf(1)}, {GapLimit: math.Inf(-1)}, {GapLimit: math.NaN()},
 		{LinearizationLevel: -2}, {LinearizationLevel: 3},
 	} {
 		_, err := m.Solve(context.Background(), o)
@@ -152,6 +153,44 @@ func TestStepLimit(t *testing.T) {
 	}
 }
 
+func TestSteps(t *testing.T) {
+	t.Parallel()
+	steps := func(limit float64) float64 {
+		m, _ := hardModel()
+		return solve(t, m, cpsat.Options{StepLimit: limit}).Steps()
+	}
+	short := steps(0.1)
+	if short < 0.1 || short >= 0.12 {
+		t.Errorf("limit 0.1 took %g steps", short)
+	}
+	for range 2 {
+		if again := steps(0.1); again != short {
+			t.Errorf("limit 0.1 took %g steps, then %g", short, again)
+		}
+	}
+	if long := steps(0.5); long <= short {
+		t.Errorf("limit 0.5 took %g steps, limit 0.1 took %g", long, short)
+	}
+
+	m, _ := hardModel()
+	if r := solve(t, m, cpsat.Options{StepLimit: 1e-9}); r.Status() != cpsat.Unknown || r.Steps() <= 0 {
+		t.Errorf("%v after %g steps, want Unknown after more than 0", r.Status(), r.Steps())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	if r, err := m.Solve(ctx, cpsat.Options{}); err != context.DeadlineExceeded || r.Steps() <= 0 {
+		t.Errorf("%v, %v; want more than 0 steps and context.DeadlineExceeded", r, err)
+	}
+	if r, err := m.Solve(ctx, cpsat.Options{}); err != context.DeadlineExceeded || r.Steps() != 0 { // already ended
+		t.Errorf("%v, %v; want 0 steps and context.DeadlineExceeded", r, err)
+	}
+
+	m, _ = coverModel(rand.New(rand.NewSource(3)), 10, 60)
+	if r := solve(t, m, cpsat.Options{StepLimit: 0.5}); r.Status() != cpsat.Optimal || r.Steps() >= 0.5 {
+		t.Errorf("%v after %g steps, want Optimal in fewer than 0.5", r.Status(), r.Steps())
+	}
+}
+
 func TestTimeLimit(t *testing.T) {
 	t.Parallel()
 	m, _ := hardModel()
@@ -159,6 +198,55 @@ func TestTimeLimit(t *testing.T) {
 	r := solve(t, m, cpsat.Options{TimeLimit: time.Second})
 	if took := time.Since(start); r.Status() != cpsat.Feasible || took > 5*time.Second {
 		t.Errorf("%v after %v", r.Status(), took)
+	}
+}
+
+func TestGapLimit(t *testing.T) {
+	t.Parallel()
+	m, _ := hardModel()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	r, err := m.Solve(ctx, cpsat.Options{GapLimit: 0.05})
+	if err != nil || r.Status() != cpsat.Feasible {
+		t.Fatalf("%v, %v; want a Feasible answer and no error", r, err)
+	}
+	bound, ok := r.Bound()
+	if gap := float64(r.Total() - bound); !ok || gap <= 0 || gap > 0.05*math.Abs(float64(r.Total())) {
+		t.Errorf("total %d, bound %d %v; want them at most 5%% apart", r.Total(), bound, ok)
+	}
+
+	// The README model. Its lowest total is proven, so the limit changes nothing.
+	m = cpsat.NewModel()
+	first, second, both := m.AddBool(), m.AddBool(), m.AddBool()
+	m.AddEqual([]cpsat.Term{first.Times(1), both.Times(1)}, 1)
+	m.AddEqual([]cpsat.Term{second.Times(1), both.Times(1)}, 1)
+	m.Minimize([]cpsat.Term{first.Times(25), second.Times(17), both.Times(25)})
+	if r := solve(t, m, cpsat.Options{GapLimit: 0.05}); r.Status() != cpsat.Optimal || r.Total() != 25 {
+		t.Errorf("%v, total %d, want Optimal, 25", r.Status(), r.Total())
+	}
+}
+
+// endsDuring is a context that has ended by the second time it is asked, but
+// never stops the solve.
+type endsDuring struct {
+	context.Context
+	asked bool
+}
+
+func (c *endsDuring) Err() error {
+	if c.asked {
+		return context.Canceled
+	}
+	c.asked = true
+	return nil
+}
+
+func TestGapLimitBeforeContextEnds(t *testing.T) {
+	t.Parallel()
+	m, _ := hardModel()
+	r, err := m.Solve(&endsDuring{Context: context.Background()}, cpsat.Options{GapLimit: 0.05})
+	if err != nil || r.Status() != cpsat.Feasible {
+		t.Errorf("%v, %v; want a Feasible answer and no error", r, err)
 	}
 }
 
