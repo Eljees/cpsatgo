@@ -1,0 +1,243 @@
+package cpsat_test
+
+import (
+	"context"
+	"errors"
+	"math"
+	"math/rand"
+	"strings"
+	"testing"
+
+	"github.com/egoisutolabs/cpsatgo/cpsat"
+)
+
+func solve(t *testing.T, m *cpsat.Model, o cpsat.Options) *cpsat.Result {
+	t.Helper()
+	r, err := m.Solve(context.Background(), o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+func wantInvalid(t *testing.T, m *cpsat.Model, reason string) {
+	t.Helper()
+	r, err := m.Solve(context.Background(), cpsat.Options{})
+	var invalid *cpsat.InvalidModelError
+	if !errors.As(err, &invalid) || r != nil {
+		t.Fatalf("got %v, %v; want an InvalidModelError", r, err)
+	}
+	if !strings.Contains(invalid.Reason, reason) {
+		t.Errorf("reason %q does not mention %q", invalid.Reason, reason)
+	}
+}
+
+func TestVariableTwiceInSum(t *testing.T) {
+	m := cpsat.NewModel()
+	x, y := m.AddInt(0, 100), m.AddInt(0, 100)
+	m.AddAtLeast([]cpsat.Term{x.Times(1), x.Times(1), y.Times(1)}, 7)
+	m.Minimize([]cpsat.Term{x.Times(3), y.Times(5)})
+	r := solve(t, m, cpsat.DefaultOptions())
+	if value, ok := r.Value(x); r.Status() != cpsat.Optimal || r.Total() != 12 || value != 4 || !ok {
+		t.Fatalf("%v total %d, x = %d %v", r.Status(), r.Total(), value, ok)
+	}
+	if bound, ok := r.Bound(); bound != 12 || !ok {
+		t.Errorf("bound %d %v", bound, ok)
+	}
+}
+
+func TestAtMost(t *testing.T) {
+	m := cpsat.NewModel()
+	x, y := m.AddInt(-5, 50), m.AddInt(-5, 50)
+	m.AddAtMost([]cpsat.Term{x.Times(2), y.Times(1)}, 11)
+	m.Minimize([]cpsat.Term{x.Times(-3), y.Times(-1)})
+	if r := solve(t, m, cpsat.Options{}); r.Status() != cpsat.Optimal || r.Total() != -19 { // x = 8, y = -5
+		t.Fatal(r.Status(), r.Total())
+	}
+}
+
+func TestAtMostOne(t *testing.T) {
+	m := cpsat.NewModel()
+	a, b, c := m.AddBool(), m.AddInt(0, 1), m.AddBool()
+	m.AddAtMostOne(a, b, c)
+	m.Minimize([]cpsat.Term{a.Times(-2), b.Times(-3), c.Times(-1)})
+	if r := solve(t, m, cpsat.Options{}); r.Status() != cpsat.Optimal || r.Total() != -3 {
+		t.Fatal(r.Status(), r.Total())
+	}
+}
+
+func TestEmptySums(t *testing.T) {
+	m := cpsat.NewModel()
+	m.AddEqual(nil, 0)
+	m.Minimize(nil)
+	r := solve(t, m, cpsat.Options{})
+	if bound, ok := r.Bound(); r.Status() != cpsat.Optimal || r.Total() != 0 || bound != 0 || !ok {
+		t.Errorf("empty sum = 0: %v, total %d, bound %d %v", r.Status(), r.Total(), bound, ok)
+	}
+
+	m = cpsat.NewModel()
+	v := m.AddBool()
+	m.AddEqual(nil, 1)
+	r = solve(t, m, cpsat.Options{})
+	_, hasValue := r.Value(v)
+	_, hasBound := r.Bound()
+	if r.Status() != cpsat.Infeasible || hasValue || hasBound {
+		t.Errorf("empty sum = 1: %v, value %v, bound %v", r.Status(), hasValue, hasBound)
+	}
+}
+
+func TestZeroModel(t *testing.T) {
+	var m cpsat.Model
+	x := m.AddInt(3, 9)
+	m.SuggestValue(x, 5)
+	m.Minimize([]cpsat.Term{x.Times(2)})
+	if r := solve(t, &m, cpsat.Options{}); r.Total() != 6 {
+		t.Fatal(r.Status(), r.Total())
+	}
+}
+
+func TestMinimizeAgain(t *testing.T) {
+	m := cpsat.NewModel()
+	x := m.AddInt(3, 9)
+	m.Minimize([]cpsat.Term{x.Times(1)})
+	m.Minimize([]cpsat.Term{x.Times(-1)})
+	if r := solve(t, m, cpsat.Options{}); r.Total() != -9 {
+		t.Fatal(r.Total())
+	}
+}
+
+func TestInvalidModel(t *testing.T) {
+	for name, c := range map[string]struct {
+		reason string
+		build  func(m *cpsat.Model)
+	}{
+		"at most one, not 0 or 1": {"at_most_one", func(m *cpsat.Model) { m.AddAtMostOne(m.AddInt(0, 9), m.AddBool()) }},
+		"limits reversed":         {"domain", func(m *cpsat.Model) { m.AddInt(5, 2) }},
+		"largest int64":           {"domain", func(m *cpsat.Model) { m.AddInt(0, math.MaxInt64) }},
+		"smallest int64":          {"domain", func(m *cpsat.Model) { m.AddInt(math.MinInt64, 0) }},
+		"sum could overflow": {"overflow", func(m *cpsat.Model) {
+			m.AddAtMost([]cpsat.Term{m.AddInt(0, 1<<40).Times(1 << 40)}, 5)
+		}},
+		"total could overflow": {"overflow", func(m *cpsat.Model) {
+			m.Minimize([]cpsat.Term{m.AddInt(0, 1<<40).Times(1 << 40)})
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			m := cpsat.NewModel()
+			c.build(m)
+			wantInvalid(t, m, c.reason)
+		})
+	}
+}
+
+func TestVariableFromAnotherModel(t *testing.T) {
+	other := cpsat.NewModel()
+	foreign := other.AddBool()
+	for name, v := range map[string]cpsat.Var{"another model": foreign, "zero Var": {}} {
+		for call, use := range map[string]func(m *cpsat.Model){
+			"AddEqual":     func(m *cpsat.Model) { m.AddEqual([]cpsat.Term{v.Times(1)}, 1) },
+			"AddAtLeast":   func(m *cpsat.Model) { m.AddAtLeast([]cpsat.Term{v.Times(1)}, 1) },
+			"AddAtMost":    func(m *cpsat.Model) { m.AddAtMost([]cpsat.Term{v.Times(1)}, 1) },
+			"AddAtMostOne": func(m *cpsat.Model) { m.AddAtMostOne(v) },
+			"Minimize":     func(m *cpsat.Model) { m.Minimize([]cpsat.Term{v.Times(1)}) },
+			"SuggestValue": func(m *cpsat.Model) { m.SuggestValue(v, 1) },
+		} {
+			t.Run(name+"/"+call, func(t *testing.T) {
+				m := cpsat.NewModel()
+				m.AddBool()
+				use(m)
+				m.AddEqual([]cpsat.Term{foreign.Times(1)}, 1) // the first bad call is the one reported
+				wantInvalid(t, m, call+" ")
+			})
+		}
+	}
+
+	m := cpsat.NewModel()
+	m.AddBool()
+	r := solve(t, m, cpsat.Options{})
+	later := m.AddBool()
+	for name, v := range map[string]cpsat.Var{"another model": foreign, "zero Var": {}, "added after the solve": later} {
+		if _, ok := r.Value(v); ok {
+			t.Errorf("Value has a value for a variable from: %s", name)
+		}
+	}
+}
+
+func TestSuggestValue(t *testing.T) {
+	for name, values := range map[string][]int64{
+		"in range": {4}, "above": {999}, "below": {-999}, "twice": {1, 2},
+		"largest int64": {math.MaxInt64}, "smallest int64": {math.MinInt64},
+	} {
+		m := cpsat.NewModel()
+		x, y := m.AddInt(0, 10), m.AddInt(0, 10)
+		m.AddAtLeast([]cpsat.Term{x.Times(1), y.Times(1)}, 3)
+		m.Minimize([]cpsat.Term{x.Times(2), y.Times(3)})
+		for _, value := range values {
+			m.SuggestValue(x, value)
+			m.SuggestValue(y, value)
+		}
+		if r := solve(t, m, cpsat.Options{}); r.Status() != cpsat.Optimal || r.Total() != 6 {
+			t.Errorf("%s: %v %d", name, r.Status(), r.Total())
+		}
+	}
+}
+
+// CP-SAT ends the whole program when a check inside it fails, so throw extreme
+// numbers at it. Reaching the end is the test.
+func TestExtremeNumbers(t *testing.T) {
+	r := rand.New(rand.NewSource(1))
+	extremes := []int64{math.MinInt64, math.MinInt64 + 1, -1 << 62, -1<<62 + 1, -1 << 40, -1, 0, 1, 2, 1 << 40, 1<<62 - 1, 1 << 62, math.MaxInt64 - 1, math.MaxInt64}
+	pick := func() int64 {
+		if r.Intn(2) == 0 {
+			return int64(r.Intn(21) - 10)
+		}
+		return extremes[r.Intn(len(extremes))]
+	}
+	solved, rejected := 0, 0
+	for range 4000 {
+		m := cpsat.NewModel()
+		var vars []cpsat.Var
+		for range r.Intn(4) + 1 {
+			a, b := pick(), pick()
+			vars = append(vars, m.AddInt(min(a, b), max(a, b)))
+		}
+		sum := func() (terms []cpsat.Term) {
+			for range r.Intn(4) {
+				terms = append(terms, vars[r.Intn(len(vars))].Times(pick()))
+			}
+			return terms
+		}
+		for range r.Intn(3) {
+			switch r.Intn(4) {
+			case 0:
+				m.AddEqual(sum(), pick())
+			case 1:
+				m.AddAtLeast(sum(), pick())
+			case 2:
+				m.AddAtMost(sum(), pick())
+			case 3:
+				m.AddAtMostOne(vars[r.Intn(len(vars))], vars[r.Intn(len(vars))])
+			}
+		}
+		if r.Intn(2) == 0 {
+			m.Minimize(sum())
+		}
+		m.SuggestValue(vars[0], pick())
+		result, err := m.Solve(context.Background(), cpsat.Options{StepLimit: 0.05})
+		var invalid *cpsat.InvalidModelError
+		switch {
+		case errors.As(err, &invalid) && invalid.Reason != "":
+			rejected++
+		case err != nil:
+			t.Fatal(err)
+		default:
+			solved++
+			if bound, ok := result.Bound(); ok && bound > result.Total() {
+				t.Fatalf("bound %d is above total %d", bound, result.Total())
+			}
+		}
+	}
+	if solved < 100 || rejected < 100 {
+		t.Errorf("solved %d and rejected %d: too few of one to mean much", solved, rejected)
+	}
+}

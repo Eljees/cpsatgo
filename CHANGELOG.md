@@ -1,0 +1,20 @@
+# Changelog
+
+All notable changes to cpsatgo are recorded here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project
+uses [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.0.1] - 2026-12-27
+
+First release.
+
+### Added
+
+- The `cpsat` package: build a model from whole-number variables, sums and
+  at-most-one constraints, minimize a total, and solve it with CP-SAT from
+  OR-Tools 9.15.
+- Time and step limits, starting answers, and stopping through a
+  `context.Context`, which keeps the best answer so far.
+- Guides under `docs/` and four example programs.

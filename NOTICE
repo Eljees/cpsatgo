@@ -1,0 +1,11 @@
+cpsatgo
+Copyright (c) 2026 Egoisuto Labs (https://egoisuto.com)
+Licensed under the MIT License (see LICENSE).
+
+The code under internal/ is generated from cp_model.proto and
+sat_parameters.proto in OR-Tools (https://github.com/google/or-tools),
+Copyright Google LLC, licensed under the Apache License, Version 2.0
+(see LICENSE-or-tools).
+
+cpsatgo links against OR-Tools. OR-Tools itself is not distributed with this
+repository.

@@ -1,0 +1,344 @@
+package cpsat_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand"
+	"os"
+	"os/exec"
+	"os/signal"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/egoisutolabs/cpsatgo/cpsat"
+)
+
+// hardModel takes far longer than any test to prove optimal. All its answers
+// have a negative total.
+func hardModel() (*cpsat.Model, []cpsat.Var) {
+	r := rand.New(rand.NewSource(7))
+	m := cpsat.NewModel()
+	vars := make([]cpsat.Var, 150)
+	cost := make([]cpsat.Term, len(vars))
+	for i := range vars {
+		vars[i] = m.AddBool()
+		cost[i] = vars[i].Times(-int64(r.Intn(500) + 300))
+	}
+	for range 15 {
+		sum, all := make([]cpsat.Term, len(vars)), int64(0)
+		for i, v := range vars {
+			sum[i] = v.Times(int64(r.Intn(1000) + 1))
+			all += sum[i].Times
+		}
+		m.AddAtMost(sum, all/2)
+	}
+	m.Minimize(cost)
+	return m, vars
+}
+
+// coverModel picks sets so that each item is in exactly one of them. The lowest
+// total is worked out separately, without CP-SAT.
+func coverModel(r *rand.Rand, items, sets int) (m *cpsat.Model, lowest int64) {
+	m = cpsat.NewModel()
+	members, cost := make([]int, sets), make([]int64, sets)
+	uses, total := make([][]cpsat.Term, items), make([]cpsat.Term, sets)
+	for s := range sets {
+		for members[s] == 0 {
+			for i := range items {
+				if r.Intn(4) == 0 {
+					members[s] |= 1 << i
+				}
+			}
+		}
+		cost[s] = int64(r.Intn(100_000) - 50_000)
+		v := m.AddBool()
+		total[s] = v.Times(cost[s])
+		for i := range items {
+			if members[s]>>i&1 == 1 {
+				uses[i] = append(uses[i], v.Times(1))
+			}
+		}
+	}
+	for _, sum := range uses {
+		m.AddEqual(sum, 1)
+	}
+	m.Minimize(total)
+
+	best := make([]int64, 1<<items) // best[x] is the lowest cost to cover exactly x
+	for x := range best {
+		best[x] = math.MaxInt64
+	}
+	best[0] = 0
+	for x, sofar := range best {
+		if sofar == math.MaxInt64 {
+			continue
+		}
+		for s, set := range members {
+			if x&set == 0 {
+				best[x|set] = min(best[x|set], sofar+cost[s])
+			}
+		}
+	}
+	return m, best[len(best)-1]
+}
+
+func TestInvalidOptions(t *testing.T) {
+	m := cpsat.NewModel()
+	for _, o := range []cpsat.Options{
+		{TimeLimit: -1}, {StepLimit: -1}, {StepLimit: math.NaN()}, {Workers: -1}, {Workers: 10_001},
+		{LinearizationLevel: -2}, {LinearizationLevel: 3},
+	} {
+		_, err := m.Solve(context.Background(), o)
+		var invalid *cpsat.InvalidOptionsError
+		if !errors.As(err, &invalid) {
+			t.Errorf("%+v: got %v, want an InvalidOptionsError", o, err)
+		}
+	}
+	for _, o := range []cpsat.Options{
+		{}, {StepLimit: math.Inf(1)}, {TimeLimit: math.MaxInt64}, {Workers: 2}, {Seed: -5}, {LinearizationLevel: -1}, {LinearizationLevel: 2},
+	} {
+		if r := solve(t, m, o); r.Status() != cpsat.Optimal {
+			t.Errorf("%+v: %v", o, r.Status())
+		}
+	}
+}
+
+func answer(r *cpsat.Result, vars []cpsat.Var) string {
+	var s strings.Builder
+	bound, ok := r.Bound()
+	fmt.Fprint(&s, r.Status(), r.Total(), bound, ok)
+	for _, v := range vars {
+		value, _ := r.Value(v)
+		fmt.Fprint(&s, " ", value)
+	}
+	return s.String()
+}
+
+func TestStepLimit(t *testing.T) {
+	t.Parallel()
+	seen := map[cpsat.Status]bool{}
+	for _, limit := range []float64{1e-9, 0.01, 0.1, 0.5} {
+		var first string
+		for try := range 3 {
+			m, vars := hardModel()
+			o := cpsat.DefaultOptions()
+			if try == 2 {
+				o = cpsat.Options{} // must mean the same
+			}
+			o.StepLimit = limit
+			r := solve(t, m, o)
+			seen[r.Status()] = true
+			got := answer(r, vars)
+			if try == 0 {
+				first = got
+			} else if got != first {
+				t.Errorf("limit %g gave two results:\n%s\n%s", limit, first, got)
+			}
+			// 0 would be a wrong bound here: every answer has a negative total.
+			if bound, ok := r.Bound(); ok != (r.Status() == cpsat.Feasible) || (ok && bound > r.Total()) {
+				t.Errorf("limit %g: %v, total %d, bound %d %v", limit, r.Status(), r.Total(), bound, ok)
+			}
+		}
+	}
+	if !seen[cpsat.Unknown] || !seen[cpsat.Feasible] || len(seen) != 2 {
+		t.Errorf("statuses %v, want Unknown and Feasible", seen)
+	}
+}
+
+func TestTimeLimit(t *testing.T) {
+	t.Parallel()
+	m, _ := hardModel()
+	start := time.Now()
+	r := solve(t, m, cpsat.Options{TimeLimit: time.Second})
+	if took := time.Since(start); r.Status() != cpsat.Feasible || took > 5*time.Second {
+		t.Errorf("%v after %v", r.Status(), took)
+	}
+}
+
+// wantBestSoFar checks a result that came with a context error.
+func wantBestSoFar(t *testing.T, r *cpsat.Result, v cpsat.Var) {
+	t.Helper()
+	if r == nil {
+		t.Fatal("the result is nil")
+	}
+	_, hasValue := r.Value(v)
+	bound, hasBound := r.Bound()
+	switch r.Status() {
+	case cpsat.Unknown:
+		if hasValue || hasBound || r.Total() != 0 {
+			t.Errorf("Unknown with an answer: %v %v %d", hasValue, hasBound, r.Total())
+		}
+	case cpsat.Feasible:
+		if !hasValue || !hasBound || bound > r.Total() {
+			t.Errorf("Feasible: value %v, bound %d %v, total %d", hasValue, bound, hasBound, r.Total())
+		}
+	default:
+		t.Errorf("%v came with a context error", r.Status())
+	}
+}
+
+func TestCancel(t *testing.T) {
+	t.Parallel()
+	m, vars := hardModel()
+	for _, after := range []time.Duration{time.Millisecond, 50 * time.Millisecond, 500 * time.Millisecond} {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancelled := make(chan time.Time, 1)
+		time.AfterFunc(after, func() { cancelled <- time.Now(); cancel() })
+		r, err := m.Solve(ctx, cpsat.Options{})
+		if late := time.Since(<-cancelled); err != context.Canceled || late > time.Second {
+			t.Errorf("cancelled after %v: %v, %v later", after, err, late)
+		}
+		wantBestSoFar(t, r, vars[0])
+	}
+}
+
+func TestCancelledBeforeStart(t *testing.T) {
+	m := cpsat.NewModel()
+	v := m.AddInt(3, 9)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r, err := m.Solve(ctx, cpsat.Options{})
+	if err != context.Canceled || r == nil || r.Status() != cpsat.Unknown {
+		t.Fatalf("%v, %v; want an Unknown result and context.Canceled", r, err)
+	}
+	wantBestSoFar(t, r, v)
+	if r := solve(t, m, cpsat.Options{}); r.Status() != cpsat.Optimal { // still usable
+		t.Error(r.Status())
+	}
+}
+
+func TestDeadlineKeepsAnswer(t *testing.T) {
+	t.Parallel()
+	m, vars := hardModel()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	r, err := m.Solve(ctx, cpsat.Options{})
+	if err != context.DeadlineExceeded || r == nil || r.Status() != cpsat.Feasible || r.Total() >= 0 {
+		t.Fatalf("%v, %v; want a Feasible answer and context.DeadlineExceeded", r, err)
+	}
+	wantBestSoFar(t, r, vars[0])
+}
+
+// Cancels close to the moment a solve ends, when stopping it is most delicate.
+func TestCancelAtTheEnd(t *testing.T) {
+	t.Parallel()
+	const goroutines, solves = 3, 400
+	m, lowest := coverModel(rand.New(rand.NewSource(3)), 10, 60)
+	var group sync.WaitGroup
+	var finished, stopped atomic.Int32
+	for g := range goroutines {
+		group.Go(func() {
+			r := rand.New(rand.NewSource(int64(g)))
+			for range solves {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Duration(r.Intn(8000))*time.Microsecond)
+				result, err := m.Solve(ctx, cpsat.Options{})
+				cancel()
+				switch {
+				case result == nil:
+					t.Errorf("nil result with %v", err)
+				case err == nil && result.Status() == cpsat.Optimal && result.Total() == lowest:
+					finished.Add(1)
+				case err == context.DeadlineExceeded && result.Status() == cpsat.Unknown:
+					stopped.Add(1)
+				case err == context.DeadlineExceeded && result.Status() == cpsat.Feasible && result.Total() >= lowest:
+					stopped.Add(1)
+				default:
+					t.Errorf("%v, total %d, %v; lowest is %d", result.Status(), result.Total(), err, lowest)
+				}
+			}
+		})
+	}
+	group.Wait()
+	t.Logf("%d finished, %d stopped", finished.Load(), stopped.Load())
+}
+
+func TestSixAtOnce(t *testing.T) {
+	t.Parallel()
+	r := rand.New(rand.NewSource(11))
+	type problem struct {
+		model  *cpsat.Model
+		lowest int64
+	}
+	problems := make(chan problem, 120)
+	for i := range cap(problems) {
+		items, sets := 12, 80
+		if i%20 == 0 {
+			items, sets = 15, 300
+		}
+		m, lowest := coverModel(r, items, sets)
+		problems <- problem{m, lowest}
+	}
+	close(problems)
+	var group sync.WaitGroup
+	for range 6 {
+		group.Go(func() {
+			for p := range problems {
+				// A solve that stops early must still be honest about its bound.
+				short, err := p.model.Solve(context.Background(), cpsat.Options{StepLimit: 0.002})
+				if err != nil {
+					t.Error(err)
+					continue
+				}
+				if bound, ok := short.Bound(); ok && (bound > p.lowest || short.Total() < p.lowest) {
+					t.Errorf("stopped early: bound %d, total %d, lowest is %d", bound, short.Total(), p.lowest)
+				}
+				full, err := p.model.Solve(context.Background(), cpsat.Options{LinearizationLevel: 2})
+				if err != nil {
+					t.Error(err)
+					continue
+				}
+				if p.lowest == math.MaxInt64 {
+					if full.Status() != cpsat.Infeasible {
+						t.Errorf("%v, want Infeasible", full.Status())
+					}
+				} else if bound, _ := full.Bound(); full.Status() != cpsat.Optimal || full.Total() != p.lowest || bound != p.lowest {
+					t.Errorf("%v, total %d, bound %d, want %d", full.Status(), full.Total(), bound, p.lowest)
+				}
+			}
+		})
+	}
+	group.Wait()
+}
+
+func TestNoGoroutinesLeft(t *testing.T) { // not parallel, so nothing else is running
+	m, _ := coverModel(rand.New(rand.NewSource(1)), 6, 15)
+	before := runtime.NumGoroutine()
+	for range 200 {
+		solve(t, m, cpsat.Options{})
+	}
+	if after := runtime.NumGoroutine(); after > before {
+		t.Errorf("%d goroutines before, %d after", before, after)
+	}
+}
+
+// An interrupt goes to the whole program, so this runs in another copy of it.
+func TestInterrupt(t *testing.T) {
+	t.Parallel()
+	const child = "CPSAT_TEST_INTERRUPT"
+	if os.Getenv(child) == "" {
+		c := exec.Command(os.Args[0], "-test.run=^TestInterrupt$")
+		c.Env = append(os.Environ(), child+"=1")
+		if out, err := c.CombinedOutput(); err != nil || !strings.Contains(string(out), "interrupt seen, then Feasible") {
+			t.Errorf("%v\n%s", err, out)
+		}
+		return
+	}
+	interrupts := make(chan os.Signal, 1)
+	signal.Notify(interrupts, os.Interrupt)
+	time.AfterFunc(200*time.Millisecond, func() { syscall.Kill(os.Getpid(), syscall.SIGINT) })
+	m, _ := hardModel()
+	r := solve(t, m, cpsat.Options{TimeLimit: 2 * time.Second})
+	select {
+	case <-interrupts:
+		fmt.Println("interrupt seen, then", r.Status())
+	default:
+		fmt.Println("no interrupt seen")
+	}
+}
