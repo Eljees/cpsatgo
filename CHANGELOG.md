@@ -10,11 +10,27 @@ uses [Semantic Versioning](https://semver.org/).
 
 - `Model.Name` gives a variable a name, which CP-SAT's errors about it then show.
 - Printing a `Model` lists its variables, names and constraints.
+- `AddAllDifferent` gives every variable a different value.
+- `AddAllowed` and `AddForbidden` take a list of combinations that are the only
+  ones allowed, or that are ruled out.
+- `AddIntFrom` adds a variable that skips values, such as 0 or from 20 to 40.
+- `AddLargest` and `AddSmallest` set a variable to the largest or smallest of
+  others.
+- `AddProduct` multiplies variables.
+- `AddQuotient` and `AddRemainder` divide one variable by another, with the same
+  rounding as Go.
+- `AddLookup` picks a value from a list by its position.
+- `AddOdd` requires an odd number of choices.
 - `Model.Maximize` makes a total as high as possible, without negating any
   numbers.
 - `Options.Log` receives CP-SAT's own log, which helps to see why a solve is
   slow.
 - `Model.SolveMany` returns the best few answers instead of one.
+
+### Fixed
+
+- When CP-SAT rejects a model without saying why, `InvalidModelError` now says so
+  instead of ending after the colon.
 
 ## [0.1.0] - 2026-12-27
 
