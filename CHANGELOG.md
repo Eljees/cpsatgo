@@ -10,6 +10,11 @@ uses [Semantic Versioning](https://semver.org/).
 
 - `Model.Name` gives a variable a name, which CP-SAT's errors about it then show.
 - Printing a `Model` lists its variables, names and constraints.
+- `Task.OnlyIf` makes a task happen only if every one of its conditions is 1, so
+  a job can choose between machines.
+- `Task.LengthVar` lets the solver decide how long a task takes.
+- `Use` and `Model.AddCapacity`, which limit how much tasks use at once.
+- `Box` and `Model.AddNoOverlap2D`, which keep boxes from overlapping.
 - `AddAllDifferent` gives every variable a different value.
 - `AddAllowed` and `AddForbidden` take a list of combinations that are the only
   ones allowed, or that are ruled out.
@@ -26,6 +31,11 @@ uses [Semantic Versioning](https://semver.org/).
 - `Options.Log` receives CP-SAT's own log, which helps to see why a solve is
   slow.
 - `Model.SolveMany` returns the best few answers instead of one.
+
+### Changed
+
+- `Task` has new fields, so it can no longer be compared with `==`, and
+  `Task{start, 3}` must be written with field names.
 
 ### Fixed
 

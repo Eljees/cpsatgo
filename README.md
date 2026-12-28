@@ -65,8 +65,10 @@ programs.
 ## Status
 
 cpsatgo is pre-1.0 and its API may still change. It covers sums, choices,
-listed combinations, arithmetic between variables, and tasks that cannot overlap.
-It is tested on macOS and Linux against OR-Tools 9.15 on every push.
+listed combinations, arithmetic between variables, tasks that cannot overlap or
+that share a capacity, and boxes that cannot overlap. Tasks can be optional and
+have a flexible length. It is tested on macOS and Linux against OR-Tools 9.15 on
+every push.
 
 ## Contributing
 

@@ -7,6 +7,7 @@ package cpsat
 
 import (
 	"math"
+	"slices"
 	"unicode/utf8"
 
 	"google.golang.org/protobuf/encoding/prototext"
@@ -258,33 +259,217 @@ func (m *Model) reject(reason string) {
 
 // Task is something that starts at Start and takes Length. It ends at
 // Start + Length, and another task may start at that moment.
+//
+// With LengthVar, which is used instead of Length, the solver decides how long
+// the task takes. Its limits cannot allow a length below 0.
+//
+// With OnlyIf, the task happens only if every condition is 1, and is ignored
+// otherwise. Sums that use its Start still apply. Each condition must be limited
+// to 0 and 1, as those from [Model.AddBool] are.
 type Task struct {
-	Start  Var
-	Length int64
+	Start     Var
+	Length    int64
+	LengthVar Var
+	OnlyIf    []Var
 }
 
 // AddNoOverlap keeps every two of the tasks from running at the same time. A
-// task with a Length of 0 cannot be inside another one. CP-SAT rejects a Length
-// below 0.
+// task with a length of 0 cannot be inside another one. A length below 0 is a
+// mistake, and so is a task with both a Length and a LengthVar.
 func (m *Model) AddNoOverlap(tasks ...Task) {
-	for _, task := range tasks {
-		if !m.owns("AddNoOverlap", task.Start) {
-			return
-		}
+	if !m.checkTasks("AddNoOverlap", tasks) {
+		return
 	}
-	intervals := make([]int32, len(tasks)) // places in proto.Constraints
-	for i, task := range tasks {
-		start, once := []int32{task.Start.index}, []int64{1}
-		intervals[i] = int32(len(m.proto.Constraints))
-		m.proto.Constraints = append(m.proto.Constraints, &cpmodel.ConstraintProto{
-			Constraint: &cpmodel.ConstraintProto_Interval{Interval: &cpmodel.IntervalConstraintProto{
-				Start: &cpmodel.LinearExpressionProto{Vars: start, Coeffs: once},
-				Size:  &cpmodel.LinearExpressionProto{Offset: task.Length},
-				End:   &cpmodel.LinearExpressionProto{Vars: start, Coeffs: once, Offset: task.Length},
-			}},
-		})
-	}
+	intervals := m.addIntervals(tasks, 1)
 	m.proto.Constraints = append(m.proto.Constraints, &cpmodel.ConstraintProto{
 		Constraint: &cpmodel.ConstraintProto_NoOverlap{NoOverlap: &cpmodel.NoOverlapConstraintProto{Intervals: intervals}},
 	})
+}
+
+// Use is a task and how much it uses while it runs, such as staff or cranes.
+type Use struct {
+	Task   Task
+	Amount int64
+}
+
+// AddCapacity lets the tasks that run at the same time use no more than most in
+// total. A task with an Amount or a length of 0 uses nothing. CP-SAT rejects an
+// Amount below 0. With most below 0, the model has no answer.
+//
+// It is a mistake if most times the time from the earliest start to the latest
+// end is over 2⁶¹, or if the lengths times their amounts add up to more than
+// that. Use larger units then, such as minutes instead of nanoseconds.
+func (m *Model) AddCapacity(most int64, uses ...Use) {
+	tasks, amounts := make([]Task, len(uses)), make([]*cpmodel.LinearExpressionProto, len(uses))
+	for i, use := range uses {
+		tasks[i], amounts[i] = use.Task, &cpmodel.LinearExpressionProto{Offset: use.Amount}
+	}
+	if !m.checkTasks("AddCapacity", tasks) {
+		return
+	}
+	// Once every task left has length 1, CP-SAT 9.15 can count one that should be
+	// ignored. Doubling every time avoids that and does not change the answer.
+	scale := int64(1)
+	for _, task := range tasks {
+		if least, most := m.lengths(task); len(task.OnlyIf) > 0 && least <= 1 && most >= 1 {
+			scale = 2
+		}
+	}
+	filled := 0.0
+	for i, task := range tasks {
+		_, length := m.lengths(task)
+		filled += float64(length) * float64(uses[i].Amount)
+	}
+	if !m.checkArea("AddCapacity", float64(most)*m.span(tasks), filled) {
+		return
+	}
+	intervals := m.addIntervals(tasks, scale)
+	m.proto.Constraints = append(m.proto.Constraints, &cpmodel.ConstraintProto{
+		Constraint: &cpmodel.ConstraintProto_Cumulative{Cumulative: &cpmodel.CumulativeConstraintProto{
+			Capacity: &cpmodel.LinearExpressionProto{Offset: most}, Intervals: intervals, Demands: amounts,
+		}},
+	})
+}
+
+// Box is a rectangle. Its sides are tasks: X starts at the left edge and is as
+// long as the box is wide, and Y does the same from the bottom edge.
+type Box struct {
+	X, Y Task
+}
+
+// AddNoOverlap2D keeps every two of the boxes from overlapping. They may touch.
+// A box with a side of 0 cannot be inside another one. If X or Y has an OnlyIf,
+// the box is ignored unless the conditions of both hold. The sides follow the
+// same rules as the tasks of [Model.AddNoOverlap].
+//
+// It is a mistake if the area in which the boxes can be, or the sum of their own
+// areas, is over 2⁶¹.
+func (m *Model) AddNoOverlap2D(boxes ...Box) {
+	sides := make([]Task, 2*len(boxes)) // every X, then every Y
+	for i, box := range boxes {
+		// CP-SAT 9.15 can give a wrong answer if X and Y have different conditions.
+		conditions := slices.Concat(box.X.OnlyIf, box.Y.OnlyIf)
+		box.X.OnlyIf, box.Y.OnlyIf = conditions, conditions
+		sides[i], sides[len(boxes)+i] = box.X, box.Y
+	}
+	if !m.checkTasks("AddNoOverlap2D", sides) {
+		return
+	}
+	filled := 0.0
+	for _, box := range boxes {
+		_, width := m.lengths(box.X)
+		_, height := m.lengths(box.Y)
+		filled += float64(width) * float64(height)
+	}
+	if !m.checkArea("AddNoOverlap2D", m.span(sides[:len(boxes)])*m.span(sides[len(boxes):]), filled) {
+		return
+	}
+	intervals := m.addIntervals(sides, 1)
+	m.proto.Constraints = append(m.proto.Constraints, &cpmodel.ConstraintProto{
+		Constraint: &cpmodel.ConstraintProto_NoOverlap_2D{NoOverlap_2D: &cpmodel.NoOverlap2DConstraintProto{
+			XIntervals: intervals[:len(boxes)], YIntervals: intervals[len(boxes):],
+		}},
+	})
+}
+
+// checkTasks reports whether every task can be used, and records a bad call if
+// not.
+func (m *Model) checkTasks(call string, tasks []Task) bool {
+	for _, task := range tasks {
+		if _, ok := m.indexes(call, task.OnlyIf); !ok || !m.owns(call, task.Start) {
+			return false
+		}
+		if task.LengthVar != (Var{}) {
+			if !m.owns(call, task.LengthVar) {
+				return false
+			}
+			if task.Length != 0 {
+				m.reject(call + " was given a task with both a Length and a LengthVar")
+				return false
+			}
+		}
+		if least, _ := m.lengths(task); least < 0 { // with OnlyIf, CP-SAT would only set a condition to 0
+			m.reject(call + " was given a task whose length can be below 0")
+			return false
+		}
+	}
+	return true
+}
+
+// checkArea reports whether the room for some tasks, and the most that they can
+// fill of it, are small enough. It records a bad call if not. CP-SAT 9.15 can end
+// the whole program when one of them is just below 2⁶³, and AddCapacity may have
+// to double them.
+func (m *Model) checkArea(call string, room, filled float64) bool {
+	if max(room, filled) <= 1<<61 {
+		return true
+	}
+	m.reject(call + " was given numbers that are too large together. Use closer limits or larger units")
+	return false
+}
+
+// span returns the time from the earliest start to the latest end of the tasks.
+func (m *Model) span(tasks []Task) float64 {
+	first, last := math.Inf(1), math.Inf(-1)
+	for _, task := range tasks {
+		least, most := m.limits(task.Start)
+		_, length := m.lengths(task)
+		first, last = min(first, float64(least)), max(last, float64(most)+float64(length))
+	}
+	return max(0, last-first)
+}
+
+// addIntervals adds CP-SAT's form of each task, with its times multiplied by
+// scale, and returns their places in proto.Constraints.
+func (m *Model) addIntervals(tasks []Task, scale int64) []int32 {
+	intervals := make([]int32, len(tasks))
+	for i, task := range tasks {
+		times := []int64{scale}
+		start := &cpmodel.LinearExpressionProto{Vars: []int32{task.Start.index}, Coeffs: times}
+		size := &cpmodel.LinearExpressionProto{Offset: min(task.Length, math.MaxInt64/scale) * scale}
+		end := &cpmodel.LinearExpressionProto{Vars: start.Vars, Coeffs: times, Offset: size.Offset}
+		if task.LengthVar != (Var{}) {
+			size = &cpmodel.LinearExpressionProto{Vars: []int32{task.LengthVar.index}, Coeffs: times}
+			end = &cpmodel.LinearExpressionProto{Vars: []int32{m.addEnd(task).index}, Coeffs: times}
+		}
+		conditions := make([]int32, len(task.OnlyIf))
+		for j, v := range task.OnlyIf {
+			conditions[j] = v.index
+		}
+		intervals[i] = int32(len(m.proto.Constraints))
+		m.proto.Constraints = append(m.proto.Constraints, &cpmodel.ConstraintProto{
+			EnforcementLiteral: conditions,
+			Constraint: &cpmodel.ConstraintProto_Interval{Interval: &cpmodel.IntervalConstraintProto{
+				Start: start, Size: size, End: end,
+			}},
+		})
+	}
+	return intervals
+}
+
+// addEnd adds a hidden variable that is always the Start of task plus its
+// LengthVar. CP-SAT does not connect the three itself, and the end of an
+// interval can only have one variable. Its limits cannot overflow unless those of
+// the other two are too large for CP-SAT, which then rejects the model.
+func (m *Model) addEnd(task Task) Var {
+	leastStart, mostStart := m.limits(task.Start)
+	leastLength, mostLength := m.lengths(task)
+	end := m.AddInt(leastStart+leastLength, mostStart+mostLength)
+	m.Name(end, "end of a task")
+	m.AddEqual([]Term{task.Start.Times(1), task.LengthVar.Times(1), end.Times(-1)}, 0)
+	return end
+}
+
+// limits returns the lowest and highest value that v can have.
+func (m *Model) limits(v Var) (least, most int64) {
+	domain := m.proto.Variables[v.index].Domain
+	return domain[0], domain[len(domain)-1]
+}
+
+// lengths returns the lowest and highest length that task can have.
+func (m *Model) lengths(task Task) (least, most int64) {
+	if task.LengthVar != (Var{}) {
+		return m.limits(task.LengthVar)
+	}
+	return task.Length, task.Length
 }
